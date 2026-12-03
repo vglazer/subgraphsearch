@@ -10,7 +10,8 @@ use pyo3::types::{PyBytes, PyDict, PyTuple};
 use subgraphsearch_core::formats::{self, Format, WriteOptions};
 use subgraphsearch_core::rng::{Randu, RngKind, Xoshiro};
 use subgraphsearch_core::{
-    Error, Graph, Model, SearchGraph, SearchParams, WeightedGraph, generate, layout, legacy, ops,
+    Error, Graph, Model, SearchGraph, SearchParams, Storage, WeightedGraph, generate, layout,
+    legacy, ops,
 };
 
 fn err(e: Error) -> PyErr {
@@ -48,23 +49,49 @@ impl PyGraph {
 
 #[pymethods]
 impl PyGraph {
-    /// Graph(n, edges): a graph on n vertices with the given (u, v) edges.
+    /// Graph(n, edges, storage="auto"): a graph on n vertices with the given (u, v) edges; storage
+    /// is "auto", "dense" or "sparse" (see `Storage`).
     #[new]
-    fn new(n: usize, edges: Vec<(usize, usize)>) -> PyResult<Self> {
-        Ok(Self::wrap(Graph::from_edges(n, edges).map_err(err)?))
+    #[pyo3(signature = (n, edges, storage = "auto"))]
+    fn new(n: usize, edges: Vec<(usize, usize)>, storage: &str) -> PyResult<Self> {
+        let storage: Storage = storage.parse().map_err(err)?;
+        Ok(Self::wrap(
+            Graph::from_edges_with_storage(n, edges, storage).map_err(err)?,
+        ))
     }
 
     /// A graph from edges packed as little-endian uint32 (u, v) pairs, e.g. numpy's tobytes().
     #[staticmethod]
-    fn from_edge_bytes(n: usize, data: &[u8]) -> PyResult<Self> {
+    #[pyo3(signature = (n, data, storage = "auto"))]
+    fn from_edge_bytes(py: Python<'_>, n: usize, data: &[u8], storage: &str) -> PyResult<Self> {
+        let storage: Storage = storage.parse().map_err(err)?;
         if !data.len().is_multiple_of(8) {
             return Err(PyValueError::new_err(
                 "edge data must be a whole number of uint32 pairs",
             ));
         }
         let word = |c: &[u8]| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
-        let edges = data.chunks_exact(8).map(|c| (word(&c[..4]), word(&c[4..])));
-        Ok(Self::wrap(Graph::from_edges(n, edges).map_err(err)?))
+        let graph = py.detach(|| {
+            let edges = data.chunks_exact(8).map(|c| (word(&c[..4]), word(&c[4..])));
+            Graph::from_edges_with_storage(n, edges, storage)
+        });
+        Ok(Self::wrap(graph.map_err(err)?))
+    }
+
+    /// Whether the graph keeps its adjacency matrix ("dense") or only neighbor lists ("sparse").
+    #[getter]
+    fn storage(&self) -> &'static str {
+        if self.inner.is_dense() {
+            "dense"
+        } else {
+            "sparse"
+        }
+    }
+
+    /// The same graph with the given storage: "auto", "dense" or "sparse".
+    fn with_storage(&self, storage: &str) -> PyResult<Self> {
+        let storage: Storage = storage.parse().map_err(err)?;
+        Ok(Self::wrap(self.inner.with_storage(storage)))
     }
 
     /// The graph on vectors packed as little-endian int64 rows of length `dim`, joined when their
@@ -228,8 +255,8 @@ impl PyGraph {
         Ok(self.inner.induced_edge_count(&vertices))
     }
 
-    fn complement(&self) -> Self {
-        Self::wrap(ops::complement(&self.inner))
+    fn complement(&self) -> PyResult<Self> {
+        Ok(Self::wrap(ops::try_complement(&self.inner).map_err(err)?))
     }
 
     fn induced(&self, vertices: Vec<usize>) -> PyResult<Self> {
