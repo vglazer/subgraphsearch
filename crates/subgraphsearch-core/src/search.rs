@@ -33,7 +33,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::Error;
-use crate::graph::{Graph, WeightedGraph, bit};
+use crate::graph::{Graph, RowMarks, WeightedGraph, bit};
 use crate::rng::{Randu, RngKind, SearchRng, Xoshiro};
 
 /// Number of "boxes" in the distribution of moves needed by successful experiments.
@@ -52,7 +52,9 @@ pub trait SearchGraph: Sync {
     fn num_vertices(&self) -> usize;
     /// Neighbors of `u`, ascending.
     fn neighbors(&self, u: usize) -> &[u32];
-    fn adjacency_row(&self, u: usize) -> Self::Row<'_>;
+    /// Row `u`. A sparse [`Graph`] builds it in `marks` (see [`Graph::is_dense`]); other graphs
+    /// ignore `marks`.
+    fn adjacency_row<'a>(&'a self, u: usize, marks: &'a mut RowMarks) -> Self::Row<'a>;
     /// What the edge `{u, v}` contributes to the subgraph's value: its weight, or 0 or 1.
     fn edge_value(&self, u: usize, v: usize) -> i64;
     /// The graph as an unweighted [`Graph`], if it is one (regular searches need one).
@@ -111,8 +113,8 @@ impl SearchGraph for Graph {
     fn neighbors(&self, u: usize) -> &[u32] {
         Graph::neighbors(self, u)
     }
-    fn adjacency_row(&self, u: usize) -> &[u64] {
-        self.row(u)
+    fn adjacency_row<'a>(&'a self, u: usize, marks: &'a mut RowMarks) -> &'a [u64] {
+        self.row_in(u, marks)
     }
     fn edge_value(&self, u: usize, v: usize) -> i64 {
         i64::from(self.has_edge(u, v))
@@ -142,7 +144,7 @@ impl SearchGraph for WeightedGraph {
     fn neighbors(&self, u: usize) -> &[u32] {
         WeightedGraph::neighbors(self, u)
     }
-    fn adjacency_row(&self, u: usize) -> &[u8] {
+    fn adjacency_row<'a>(&'a self, u: usize, _marks: &'a mut RowMarks) -> &'a [u8] {
         self.row(u)
     }
     fn edge_value(&self, u: usize, v: usize) -> i64 {
@@ -979,6 +981,8 @@ struct Workspace {
     /// The candidate columns' positions bucketed by subgraph degree: bucket `b` (degree
     /// `all_lo + b`) is `bucket_pos[bucket_start[b]..bucket_start[b + 1]]`, in increasing position.
     buckets: Buckets,
+    /// Scratch space for the rows of a sparse graph.
+    marks: RowMarks,
 }
 
 impl Workspace {
@@ -1031,6 +1035,7 @@ impl Workspace {
             tabu_out: Vec::new(),
             rows: Vec::with_capacity(params.size),
             buckets: Buckets::default(),
+            marks: RowMarks::new(),
         };
         if ws.tenure > 1 {
             ws.tabu_in = vec![0; v];
@@ -1129,7 +1134,7 @@ impl Workspace {
         let mut asp_mov = 0;
         // swap rest_vert back out for any outside vertex
         let degree = new_min_val - i64::from(self.sub_degs[rest_vert]);
-        let row = graph.adjacency_row(rest_vert);
+        let row = graph.adjacency_row(rest_vert, &mut self.marks);
         for k in 0..self.v_rest {
             let vert = self.rest_verts[k];
             let val = (degree - row.value(vert) + i64::from(self.sub_degs[vert])).abs();
@@ -1141,7 +1146,7 @@ impl Workspace {
         }
         // swap sub_vert back in for any subgraph vertex
         let degree = new_min_val + i64::from(self.sub_degs[sub_vert]);
-        let row = graph.adjacency_row(sub_vert);
+        let row = graph.adjacency_row(sub_vert, &mut self.marks);
         for k in 0..self.v_sub {
             let vert = self.sub_verts[k];
             if vert == rest_vert {
@@ -1215,7 +1220,7 @@ impl Workspace {
             if bound >= g_opt_val {
                 continue;
             }
-            let row = graph.adjacency_row(s);
+            let row = graph.adjacency_row(s, &mut self.marks);
             let mut consider = |t: usize, asp_mov: &mut usize| {
                 let val = (degree - row.value(t) + i64::from(self.sub_degs[t])).abs();
                 if val < g_opt_val && *asp_mov < cap {
@@ -1609,7 +1614,7 @@ impl Workspace {
             for i in std::iter::once(first).chain((0..self.rows.len()).filter(|&i| i != first)) {
                 let (vert, w_cols, degree, bound) = self.rows[i];
                 if bound < opt_val {
-                    let row = graph.adjacency_row(vert);
+                    let row = graph.adjacency_row(vert, &mut self.marks);
                     opt_val = if bucketed {
                         self.buckets.row_min(
                             row,
@@ -1641,7 +1646,7 @@ impl Workspace {
             if bound > opt_val {
                 continue;
             }
-            let row = graph.adjacency_row(vert);
+            let row = graph.adjacency_row(vert, &mut self.marks);
             let collected = bucketed
                 && self.buckets.collect_row(
                     row,

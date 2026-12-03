@@ -2,11 +2,27 @@
 //! and (Seidel) switching, plus graphs built from incidence structures, and products of graphs.
 
 use crate::Error;
-use crate::graph::{Graph, GraphBuilder};
+use crate::graph::{DENSE_LIMIT_BYTES, Graph, GraphBuilder, Storage};
 
-/// The complement of `g`.
+/// The complement of `g`. Panics where [`try_complement`] fails: use that for graphs that may be
+/// large and sparse.
 pub fn complement(g: &Graph) -> Graph {
+    try_complement(g).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The complement of `g`, or an error if it cannot be stored: beyond the size at which graphs are
+/// stored sparse (see [`Storage`]), a sparse graph's complement is nearly complete, and its
+/// neighbor lists would take more than [`DENSE_LIMIT_BYTES`].
+pub fn try_complement(g: &Graph) -> Result<Graph, Error> {
     let n = g.num_vertices();
+    let pairs = n.saturating_mul(n.saturating_sub(1)) / 2;
+    let edges = pairs - g.num_edges();
+    if !Storage::Auto.is_dense_for(n) && edges.saturating_mul(8) > DENSE_LIMIT_BYTES {
+        return Err(Error::Invalid(format!(
+            "the complement of this graph has {edges} edges, too many to store for {n} vertices \
+             (its neighbor lists would take more than 1 GiB)"
+        )));
+    }
     let mut b = GraphBuilder::new(n);
     for i in 0..n {
         for j in i + 1..n {
@@ -15,7 +31,7 @@ pub fn complement(g: &Graph) -> Graph {
             }
         }
     }
-    b.build()
+    Ok(b.build())
 }
 
 fn check_set(g: &Graph, vertices: &[usize]) -> Result<Vec<bool>, Error> {

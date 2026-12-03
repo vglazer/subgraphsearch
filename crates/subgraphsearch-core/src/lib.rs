@@ -39,7 +39,7 @@ pub mod search;
 
 pub use formats::Format;
 pub use generate::Model;
-pub use graph::{Graph, GraphBuilder, WeightedGraph};
+pub use graph::{DENSE_LIMIT_BYTES, Graph, GraphBuilder, RowMarks, Storage, WeightedGraph};
 pub use largest::{Largest, Shape, largest};
 pub use rng::RngKind;
 pub use search::{

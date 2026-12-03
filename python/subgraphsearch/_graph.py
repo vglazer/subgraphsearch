@@ -27,19 +27,38 @@ class Graph:
     >>> g = Graph(4, [(0, 1), (1, 2), (2, 3)])
     >>> g.num_vertices, g.num_edges
     (4, 3)
+
+    ``storage`` chooses how adjacency is kept: ``"dense"`` keeps a bit matrix (``n * n / 8`` bytes)
+    alongside the neighbor lists, ``"sparse"`` keeps the neighbor lists only, and ``"auto"`` (the
+    default) is dense up to 1 GiB of matrix, about 92,700 vertices, and sparse beyond. Searches give
+    the same results either way; sparse storage makes graphs of millions of vertices possible.
     """
 
     __slots__ = ("_g",)
 
-    def __init__(self, n: int = 0, edges: Iterable[tuple[int, int]] | np.ndarray = ()):
+    def __init__(
+        self,
+        n: int = 0,
+        edges: Iterable[tuple[int, int]] | np.ndarray = (),
+        storage: str = "auto",
+    ):
         if isinstance(n, _core.Graph):
             self._g = n
             return
         if isinstance(edges, np.ndarray):
             arr = np.ascontiguousarray(edges, dtype="<u4").reshape(-1, 2)
-            self._g = _core.Graph.from_edge_bytes(int(n), arr.tobytes())
+            self._g = _core.Graph.from_edge_bytes(int(n), arr.tobytes(), storage)
         else:
-            self._g = _core.Graph(int(n), [(int(u), int(v)) for u, v in edges])
+            self._g = _core.Graph(int(n), [(int(u), int(v)) for u, v in edges], storage)
+
+    @property
+    def storage(self) -> str:
+        """``"dense"`` (with an adjacency matrix) or ``"sparse"`` (neighbor lists only)."""
+        return self._g.storage
+
+    def with_storage(self, storage: str) -> Graph:
+        """The same graph stored ``"dense"``, ``"sparse"`` or as ``"auto"`` chooses."""
+        return Graph(self._g.with_storage(storage))
 
     # ---- construction and I/O
 

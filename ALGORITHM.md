@@ -202,9 +202,20 @@ constant-time adjacency tests during move evaluation, read a row at a time. The 
 of updating $`d_S(v)`$ after a swap by the degrees of the two vertices swapped. The lists take most
 of the memory of a dense graph: one on 10,000 vertices with 25 million edges takes about 330 MB. The
 matrix dominates in large sparse graphs: one bit per pair of vertices is about 1.25 GB at 100,000
-vertices, and a weighted graph's byte per pair about 10 GB. Each thread keeps its own $`d_S(v)`$
-array and move lists, so the memory of a search beyond the graph grows with the number of vertices
-times the number of threads.
+vertices and 125 GB at a million, and a weighted graph's byte per pair about 10 GB at 100,000.
+Each thread keeps its own $`d_S(v)`$ array and move lists, so the memory of a search beyond the
+graph grows with the number of vertices times the number of threads.
+
+An unweighted graph whose matrix would exceed 1 GiB, about 92,700 vertices, is therefore stored
+*sparse*: as its adjacency lists only (`storage="dense"` or `"sparse"` in Python sets the form
+explicitly; `"auto"`, the default, chooses by size). An adjacency test is then a binary search in
+one vertex's list, and a search reads a vertex's row by marking that vertex's neighbors in a
+per-thread row of $`n`$ bits, after clearing the previous vertex's, at a cost proportional to the
+two degrees; the move evaluation itself is unchanged. Both forms give the same results, move for
+move, and a sparse graph needs memory in proportion to its edges: a random graph on 100,000
+vertices with 2.5 million edges searches in under 0.5 GB. Weighted graphs are always held as a
+matrix. The complement of a large sparse graph is nearly complete, so it is refused when its
+adjacency lists would exceed 1 GiB.
 
 The cost of a move grows in proportion to the number of vertices, and at most in proportion to the
 size of the subgraph, less where bounded rows skip most of it; a search that misses its target makes

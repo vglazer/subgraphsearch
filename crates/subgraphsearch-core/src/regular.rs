@@ -40,7 +40,7 @@
 use rayon::prelude::*;
 
 use crate::Error;
-use crate::graph::{Graph, bit};
+use crate::graph::{Graph, RowMarks, bit};
 use crate::rng::{Randu, RngKind, SearchRng, Xoshiro};
 use crate::search::{Components, Experiment, SearchParams, SearchResult};
 
@@ -349,6 +349,8 @@ struct Workspace {
     candidates: Vec<usize>,
     /// With `params.connected`.
     components: Option<Components>,
+    /// Scratch space for the rows of a sparse graph.
+    marks: RowMarks,
 }
 
 impl Workspace {
@@ -388,6 +390,7 @@ impl Workspace {
             rand_perm: Vec::with_capacity(v - v_fix),
             candidates: Vec::new(),
             components: (params.connected || params.path).then(|| Components::new(v)),
+            marks: RowMarks::new(),
         };
         ws.pos = if ws.dense {
             let mut table = vec![NOT_AN_EDGE; v * v];
@@ -965,7 +968,7 @@ impl Workspace {
                         u_cols
                     };
                     let degree = new_min_val - self.sub_degs[vert];
-                    let (row, sub_degs) = (graph.row(vert), &self.sub_degs[..]);
+                    let (row, sub_degs) = (graph.row_in(vert, &mut self.marks), &self.sub_degs[..]);
                     let mut moves = Moves {
                         sub: &mut self.sub_opt,
                         rest: &mut self.rest_opt,

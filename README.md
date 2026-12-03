@@ -205,8 +205,9 @@ vertex, chosen among the swaps that bring the subgraph closest to the target. Ve
 graphs, so the search does not circle back; and every few hundred moves a perturbation, random moves
 or a *region kick* that rebuilds the part of the subgraph nearest a random vertex, moves it out of
 local minima. Experiments run in parallel, and results depend only on the seed. Memory is the only
-limit on graph size, mostly one bit per pair of vertices, about 1.25 GB at 100,000 vertices
-([details](ALGORITHM.md#data-structures-and-limits)). [ALGORITHM.md](ALGORITHM.md) describes the
+limit on graph size: graphs up to about 90,000 vertices keep one bit per pair of vertices for fast
+adjacency tests, and larger ones only their adjacency lists, so a sparse graph needs memory in
+proportion to its edges ([details](ALGORITHM.md#data-structures-and-limits)). [ALGORITHM.md](ALGORITHM.md) describes the
 method in full, and [TUNING.md](TUNING.md) how to choose a search and its settings.
 
 ## Command line

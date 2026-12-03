@@ -1,21 +1,113 @@
 //! Simple undirected graphs on vertices `0..n`.
 //!
-//! [`Graph`] stores both a bitset adjacency matrix (O(1) edge queries, `n * n / 8` bytes) and
-//! sorted neighbor lists (fast traversal), mirroring the original C programs, which kept a
-//! `char` adjacency matrix alongside adjacency lists for the same reasons.
+//! [`Graph`] stores sorted neighbor lists (fast traversal) and, for graphs small enough, a bitset
+//! adjacency matrix (O(1) edge queries, `n * n / 8` bytes), mirroring the original C programs,
+//! which kept a `char` adjacency matrix alongside adjacency lists for the same reasons.
+//!
+//! The matrix needs 1.25 GB at 100,000 vertices and 125 GB at a million, so larger graphs are
+//! stored *sparse*, as neighbor lists only (see [`Storage`]). A sparse graph answers edge queries
+//! by binary search in a neighbor list, and gives the searches a vertex's row of the matrix by
+//! marking its neighbors in a reusable scratch row, in time proportional to its degree. Both forms give the same results.
 
 use std::sync::Arc;
 
 use crate::Error;
 
+/// How a graph stores its adjacency: as a bitset matrix alongside its neighbor lists (dense), or
+/// as neighbor lists only (sparse). Searches give the same results either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Storage {
+    /// Dense while the matrix takes at most [`DENSE_LIMIT_BYTES`], sparse beyond.
+    #[default]
+    Auto,
+    /// Always keep the matrix.
+    Dense,
+    /// Never keep the matrix.
+    Sparse,
+}
+
+/// The largest adjacency matrix [`Storage::Auto`] keeps: 1 GiB, reached at about 92,700 vertices.
+pub const DENSE_LIMIT_BYTES: usize = 1 << 30;
+
+/// The size in bytes of the adjacency matrix of a graph on `n` vertices.
+pub fn dense_bytes(n: usize) -> usize {
+    n.div_ceil(64).saturating_mul(n).saturating_mul(8)
+}
+
+impl Storage {
+    /// Whether a graph on `n` vertices keeps its matrix.
+    pub fn is_dense_for(self, n: usize) -> bool {
+        match self {
+            Storage::Dense => true,
+            Storage::Sparse => false,
+            Storage::Auto => dense_bytes(n) <= DENSE_LIMIT_BYTES,
+        }
+    }
+}
+
+impl std::str::FromStr for Storage {
+    type Err = Error;
+    fn from_str(s: &str) -> Result<Self, Error> {
+        match s {
+            "auto" => Ok(Storage::Auto),
+            "dense" => Ok(Storage::Dense),
+            "sparse" => Ok(Storage::Sparse),
+            _ => Err(Error::Invalid(format!(
+                "unknown storage {s:?}: expected auto, dense or sparse"
+            ))),
+        }
+    }
+}
+
 /// An undirected graph without self-loops or multiple edges.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// Two graphs are equal when they have the same vertices and edges, whatever their [`Storage`].
+#[derive(Clone)]
 pub struct Graph {
     n: usize,
     words_per_row: usize,
+    /// The adjacency matrix, `words_per_row` words per vertex; empty when sparse.
     bits: Vec<u64>,
+    dense: bool,
     neighbors: Vec<Vec<u32>>,
     num_edges: usize,
+    /// Unique within the process for each built graph (a clone, with the same edges, shares it),
+    /// so that [`RowMarks`] can tell graphs apart.
+    id: u64,
+}
+
+/// A fresh [`Graph::id`].
+fn next_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl PartialEq for Graph {
+    fn eq(&self, other: &Self) -> bool {
+        self.n == other.n && self.neighbors == other.neighbors
+    }
+}
+
+impl Eq for Graph {}
+
+/// Scratch space for reading rows of a sparse graph's adjacency matrix: one row of `n` bits, in
+/// which [`Graph::row_in`] marks a vertex's neighbors, clearing the previous vertex's first, so
+/// that each row costs time proportional to the degrees involved rather than to `n`. Dense graphs
+/// do not use it. Keep one per thread (a search keeps one per experiment); it may be used with
+/// several graphs, recognizing each by an id unique within the process.
+#[derive(Clone, Debug, Default)]
+pub struct RowMarks {
+    bits: Vec<u64>,
+    /// The graph (by id) and vertex whose neighbors are marked.
+    marked: Option<(u64, usize)>,
+}
+
+impl RowMarks {
+    /// Empty scratch space; it grows to a row of the graph it is first used with.
+    pub fn new() -> Self {
+        RowMarks::default()
+    }
 }
 
 impl std::fmt::Debug for Graph {
@@ -38,18 +130,41 @@ pub fn bit(row: &[u64], v: usize) -> u64 {
 pub struct GraphBuilder {
     n: usize,
     words_per_row: usize,
+    /// The adjacency matrix when dense, else empty.
     bits: Vec<u64>,
+    /// The neighbor lists when sparse (unsorted, possibly with repeats until [`Self::build`]).
+    lists: Option<Vec<Vec<u32>>>,
 }
 
 impl GraphBuilder {
-    /// Starts an empty graph on `n` vertices.
+    /// Starts an empty graph on `n` vertices, stored as [`Storage::Auto`] chooses.
     pub fn new(n: usize) -> Self {
+        GraphBuilder::with_storage(n, Storage::Auto)
+    }
+
+    /// Starts an empty graph on `n` vertices with the given storage.
+    pub fn with_storage(n: usize, storage: Storage) -> Self {
         let words_per_row = n.div_ceil(64);
-        GraphBuilder {
-            n,
-            words_per_row,
-            bits: vec![0; words_per_row * n],
+        if storage.is_dense_for(n) {
+            GraphBuilder {
+                n,
+                words_per_row,
+                bits: vec![0; words_per_row * n],
+                lists: None,
+            }
+        } else {
+            GraphBuilder {
+                n,
+                words_per_row,
+                bits: Vec::new(),
+                lists: Some(vec![Vec::new(); n]),
+            }
         }
+    }
+
+    /// Whether the graph being built keeps its adjacency matrix.
+    pub fn is_dense(&self) -> bool {
+        self.lists.is_none()
     }
 
     /// Number of vertices.
@@ -70,6 +185,16 @@ impl GraphBuilder {
 
     /// Sets or clears the edge `{u, v}`; both endpoints must be valid and distinct.
     pub(crate) fn set(&mut self, u: usize, v: usize, present: bool) {
+        if let Some(lists) = &mut self.lists {
+            if present {
+                lists[u].push(v as u32);
+                lists[v].push(u as u32);
+            } else {
+                lists[u].retain(|&x| x as usize != v);
+                lists[v].retain(|&x| x as usize != u);
+            }
+            return;
+        }
         let (wu, bu) = (u * self.words_per_row + v / 64, 1u64 << (v % 64));
         let (wv, bv) = (v * self.words_per_row + u / 64, 1u64 << (u % 64));
         if present {
@@ -82,7 +207,10 @@ impl GraphBuilder {
     }
 
     pub(crate) fn get(&self, u: usize, v: usize) -> bool {
-        self.bits[u * self.words_per_row + v / 64] >> (v % 64) & 1 == 1
+        match &self.lists {
+            Some(lists) => lists[u].contains(&(v as u32)),
+            None => self.bits[u * self.words_per_row + v / 64] >> (v % 64) & 1 == 1,
+        }
     }
 
     fn check(&self, v: usize) -> Result<(), Error> {
@@ -101,7 +229,15 @@ impl GraphBuilder {
             n,
             words_per_row,
             bits,
+            lists,
         } = self;
+        if let Some(mut lists) = lists {
+            for list in &mut lists {
+                list.sort_unstable();
+                list.dedup();
+            }
+            return Graph::from_sorted_lists(n, lists);
+        }
         let mut neighbors = Vec::with_capacity(n);
         let mut twice_edges = 0;
         for u in 0..n {
@@ -122,8 +258,10 @@ impl GraphBuilder {
             n,
             words_per_row,
             bits,
+            dense: true,
             neighbors,
             num_edges: twice_edges / 2,
+            id: next_id(),
         }
     }
 }
@@ -151,6 +289,9 @@ impl Graph {
         allowed.sort_unstable();
         allowed.dedup();
         let mut b = GraphBuilder::new(n);
+        if !b.is_dense() {
+            return Ok(Graph::sparse_from_vectors(vectors, dim, &allowed));
+        }
         let words_per_row = b.words_per_row;
         if words_per_row > 0 {
             b.bits
@@ -178,7 +319,8 @@ impl Graph {
     ///
     /// A binary code of minimum distance `d` is then a clique when `distances` is `d..=len`, and an
     /// independent set in the graph with `distances` `1..d`. Distances are computed in parallel
-    /// straight into the adjacency matrix, each as one exclusive or and a bit count.
+    /// straight into the adjacency matrix (or the neighbor lists, when stored sparse), each as one
+    /// exclusive or and a bit count.
     pub fn from_words(words: &[u64], distances: &[u32]) -> Graph {
         use rayon::prelude::*;
 
@@ -190,6 +332,9 @@ impl Graph {
             }
         }
         let mut b = GraphBuilder::new(n);
+        if !b.is_dense() {
+            return Graph::sparse_from_words(words, &wanted);
+        }
         let words_per_row = b.words_per_row;
         if words_per_row > 0 {
             b.bits
@@ -207,12 +352,85 @@ impl Graph {
         b.build()
     }
 
+    /// [`Graph::from_vectors`] for graphs stored sparse. Kept out of line, so that the dense loop
+    /// compiles as it did before sparse storage (inlined, it ran 4-6% slower).
+    #[cold]
+    #[inline(never)]
+    fn sparse_from_vectors(vectors: &[i64], dim: usize, allowed: &[i64]) -> Graph {
+        use rayon::prelude::*;
+
+        let n = vectors.len() / dim;
+        let lists = (0..n)
+            .into_par_iter()
+            .map(|u| {
+                let x = &vectors[u * dim..(u + 1) * dim];
+                let mut list = Vec::new();
+                for (v, y) in vectors.chunks_exact(dim).enumerate() {
+                    if v == u {
+                        continue;
+                    }
+                    let dot: i64 = x.iter().zip(y).map(|(a, b)| a * b).sum();
+                    if allowed.binary_search(&dot).is_ok() {
+                        list.push(v as u32);
+                    }
+                }
+                list
+            })
+            .collect();
+        Graph::from_sorted_lists(n, lists)
+    }
+
+    /// [`Graph::from_words`] for graphs stored sparse, out of line as `sparse_from_vectors` is.
+    #[cold]
+    #[inline(never)]
+    fn sparse_from_words(words: &[u64], wanted: &[bool; 65]) -> Graph {
+        use rayon::prelude::*;
+
+        let n = words.len();
+        let lists = (0..n)
+            .into_par_iter()
+            .map(|u| {
+                let x = words[u];
+                let mut list = Vec::new();
+                for (v, &y) in words.iter().enumerate() {
+                    if v != u && wanted[(x ^ y).count_ones() as usize] {
+                        list.push(v as u32);
+                    }
+                }
+                list
+            })
+            .collect();
+        Graph::from_sorted_lists(n, lists)
+    }
+
+    /// A sparse graph from neighbor lists that are already sorted, free of repeats and symmetric.
+    fn from_sorted_lists(n: usize, neighbors: Vec<Vec<u32>>) -> Graph {
+        let twice_edges: usize = neighbors.iter().map(Vec::len).sum();
+        Graph {
+            n,
+            words_per_row: n.div_ceil(64),
+            bits: Vec::new(),
+            dense: false,
+            neighbors,
+            num_edges: twice_edges / 2,
+            id: next_id(),
+        }
+    }
+
     /// Builds a graph on `n` vertices from an edge list.
     pub fn from_edges<I>(n: usize, edges: I) -> Result<Graph, Error>
     where
         I: IntoIterator<Item = (usize, usize)>,
     {
-        let mut b = GraphBuilder::new(n);
+        Graph::from_edges_with_storage(n, edges, Storage::Auto)
+    }
+
+    /// [`Graph::from_edges`] with the given storage.
+    pub fn from_edges_with_storage<I>(n: usize, edges: I, storage: Storage) -> Result<Graph, Error>
+    where
+        I: IntoIterator<Item = (usize, usize)>,
+    {
+        let mut b = GraphBuilder::with_storage(n, storage);
         for (u, v) in edges {
             b.add_edge(u, v)?;
         }
@@ -236,17 +454,77 @@ impl Graph {
         self.num_edges
     }
 
-    /// Whether `{u, v}` is an edge. Panics if either vertex is out of range.
+    /// The same graph with the given storage.
+    pub fn with_storage(&self, storage: Storage) -> Graph {
+        if storage.is_dense_for(self.n) == self.dense {
+            return self.clone();
+        }
+        if !storage.is_dense_for(self.n) {
+            return Graph::from_sorted_lists(self.n, self.neighbors.clone());
+        }
+        let mut b = GraphBuilder::with_storage(self.n, Storage::Dense);
+        for (u, v) in self.edges() {
+            b.set(u, v, true);
+        }
+        b.build()
+    }
+
+    /// Whether the graph keeps its adjacency matrix (see [`Storage`]).
+    #[inline]
+    pub fn is_dense(&self) -> bool {
+        self.dense
+    }
+
+    /// Whether `{u, v}` is an edge: a bit test when dense, a binary search in `u`'s neighbors
+    /// when sparse. Panics if either vertex is out of range.
     #[inline]
     pub fn has_edge(&self, u: usize, v: usize) -> bool {
-        self.bits[u * self.words_per_row + v / 64] >> (v % 64) & 1 == 1
+        if self.dense {
+            self.bits[u * self.words_per_row + v / 64] >> (v % 64) & 1 == 1
+        } else {
+            assert!(v < self.n, "vertex {v} out of range");
+            self.neighbors[u].binary_search(&(v as u32)).is_ok()
+        }
     }
 
     /// Row `u` of the adjacency matrix as a bitset: bit `v % 64` of word `v / 64` is set iff
-    /// `{u, v}` is an edge. Test bits with [`bit`].
+    /// `{u, v}` is an edge. Test bits with [`bit`]. Dense graphs only: panics on a sparse one
+    /// (see [`Graph::is_dense`]); the searches read sparse rows through scratch space instead.
     #[inline]
     pub fn row(&self, u: usize) -> &[u64] {
+        assert!(
+            self.dense,
+            "Graph::row on a sparse graph: use Graph::row_in"
+        );
         &self.bits[u * self.words_per_row..(u + 1) * self.words_per_row]
+    }
+
+    /// Row `u` of the adjacency matrix, as [`Graph::row`] gives it, for dense and sparse graphs
+    /// alike. A sparse graph marks `u`'s neighbors in `marks` (clearing the previous vertex's
+    /// first) and returns that row, at a cost proportional to the two degrees; a dense one ignores
+    /// `marks`.
+    #[inline]
+    pub(crate) fn row_in<'a>(&'a self, u: usize, marks: &'a mut RowMarks) -> &'a [u64] {
+        if self.dense {
+            return self.row(u);
+        }
+        let me = self.id;
+        if marks.bits.len() != self.words_per_row || marks.marked.is_some_and(|(g, _)| g != me) {
+            marks.bits = vec![0; self.words_per_row];
+            marks.marked = None;
+        }
+        if marks.marked != Some((me, u)) {
+            if let Some((_, old)) = marks.marked {
+                for &v in &self.neighbors[old] {
+                    marks.bits[v as usize / 64] = 0;
+                }
+            }
+            for &v in &self.neighbors[u] {
+                marks.bits[v as usize / 64] |= 1 << (v % 64);
+            }
+            marks.marked = Some((me, u));
+        }
+        &marks.bits
     }
 
     /// The neighbors of `u`, in ascending order.
@@ -284,11 +562,12 @@ impl Graph {
         self.num_edges as f64 / (self.n as f64 * (self.n as f64 - 1.0) / 2.0)
     }
 
-    /// Converts back into a builder, e.g. to modify the graph.
+    /// Converts back into a builder, e.g. to modify the graph, keeping its storage.
     pub fn into_builder(self) -> GraphBuilder {
         GraphBuilder {
             n: self.n,
             words_per_row: self.words_per_row,
+            lists: (!self.dense).then_some(self.neighbors),
             bits: self.bits,
         }
     }

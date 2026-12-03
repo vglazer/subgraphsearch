@@ -1359,7 +1359,7 @@ fn run_op(args: OpArgs) -> Result<()> {
         Operation::Lexicographic => ops::product(&g, h(), ops::Product::Lexicographic),
         Operation::Replacement => ops::replacement(&g, h())?,
         Operation::Zigzag => ops::zigzag(&g, h())?,
-        Operation::Complement => ops::complement(&g),
+        Operation::Complement => ops::try_complement(&g)?,
         Operation::Induce => ops::induced(&g, &args.vertices)?,
         Operation::Remove => ops::induced(&g, &ops::rest(&g, &args.vertices)?)?,
         Operation::CommonNeighbors => {

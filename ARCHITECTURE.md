@@ -68,7 +68,11 @@ they are built together and share one version number.
     two-phase loops (`run_regular`, `run_two_phase`) share the steps of a move
     (`regularity_after_swap`, `update_sub_degs`, `apply_swap`, `record`);
     `largest.rs`: the search for the largest size of a shape.
-  - `graph.rs`: `Graph` (a bit matrix and adjacency lists) and `WeightedGraph` (a byte matrix).
+  - `graph.rs`: `Graph` (adjacency lists, plus a bit matrix unless stored sparse: see `Storage`)
+    and `WeightedGraph` (a byte matrix). A sparse graph's rows are built on demand in a scratch
+    row (`RowMarks`, one per experiment), so the searches read rows the same way in both forms;
+    each graph carries an id unique within the process, by which the scratch row knows whose
+    neighbors it holds.
     Searches are written once for any type that implements the `SearchGraph` *trait*, Rust's
     form of an interface (much like an abstract base class in Python), and both graph types do.
   - `generate.rs`, `ops.rs`, `layout.rs`: random graphs, operations and products, and the
